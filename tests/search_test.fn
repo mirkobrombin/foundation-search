@@ -1,0 +1,85 @@
+package search
+
+import std.format
+import std.text
+import vec
+
+fn library() Index {
+    var out = New()
+    out.Add("fox", "The quick brown fox jumps over the lazy dog.")
+    out.Add("dog", "A dog is not a fox, but the dog barks. Dog!")
+    out.Add("it", "Perché la città è così bella? L'università.")
+    out.Add("ja", "東京都の天気は晴れです")
+    out
+}
+
+fn names(index Index, query String) String {
+    var out = ""
+    index.Search(query, 10).Each(fn(at usize, hit Hit) void capture(&out) {
+        out += text.Copy(hit.ID) + ","
+    })
+    out
+}
+
+test "words are found in any shape" {
+    const index = library()
+    expect(names(index, "DOG") == "dog,fox,")
+    expect(names(index, "citta") == "it," && names(index, "CITTÀ") == "it,")
+    expect(names(index, "universit*") == "it,")
+    expect(names(index, "天気") == "ja," && names(index, "ｆｏｘ") == "fox,dog,")
+    expect(names(index, "cat") == "" && names(index, "") == "")
+    expect(names(index, "- + \" * ?") == "")
+}
+
+test "queries ask for more than words" {
+    const index = library()
+    expect(names(index, "\"lazy dog\"") == "fox,")
+    expect(names(index, "\"dog lazy\"") == "")
+    expect(names(index, "\"the la*\"") == "fox,")
+    expect(names(index, "\"the la\"*") == "fox,")
+    expect(names(index, "\"the la\"") == "")
+    expect(names(index, "dog -barks") == "fox," && names(index, "-dog") == "")
+    expect(names(index, "+dog +quick") == "fox,")
+    expect(names(index, "+dog +cat") == "")
+    expect(names(index, "\"lazy dog") == "fox,")
+}
+
+test "titles count more" {
+    var index = New()
+    const bodies = ["sea and land", "land"]
+    const titles = ["land", "sea"]
+    for at, title in titles {
+        var texts = vec.New<Text>()
+        texts.Push(Text { Value = text.Copy(title) Weight = 5 })
+        texts.Push(Text { Value = text.Copy(bodies[at]) Weight = 1 })
+        index.AddTexts(title, texts)
+    }
+    expect(names(index, "sea") == "sea,land,")
+    // The end of the title and the start of the body are not in a row.
+    expect(names(index, "\"sea land\"") == "")
+}
+
+test "documents are changed and taken out" {
+    var index = library()
+    index.Add("fox", "nothing here")
+    expect(names(index, "quick") == "" && names(index, "nothing") == "fox,")
+    expect(index.Len() == 4 && index.Has("fox"))
+    expect(index.Remove("fox") && !index.Remove("fox") && !index.Has("fox"))
+    expect(index.Len() == 3 && names(index, "nothing") == "")
+    var round u64 = 0
+    while round < 1000 {
+        index.Add("same", "round " + format.U64(round))
+        round += 1
+    }
+    expect(index.documents.Len() < 100 && names(index, "999") == "same,")
+    expect(names(index, "998") == "" && names(index, "barks") == "dog,")
+    expect(index.Remove("same") && index.Remove("dog") && index.Remove("it"))
+    expect(index.Remove("ja") && index.Len() == 0 && index.length == 0)
+    expect(index.terms.Len() == 0 && names(index, "dog") == "")
+}
+
+test "only the best are returned" {
+    const index = library()
+    expect(index.Search("dog", 1).Len() == 1)
+    expect(index.Search("dog", 0).IsEmpty())
+}

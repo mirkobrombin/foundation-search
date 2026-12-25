@@ -1,0 +1,95 @@
+package search
+
+import reals
+import std.fs
+import std.parse
+import unicode
+import vec
+
+// Splits a line at a sign.
+fn split(value String, sign u64) vec.Vec<String> {
+    const codes = unicode.Codes(value)
+    var out = vec.New<String>()
+    var part = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        if codes.At(at) == sign {
+            out.Push(unicode.FromCodes(part))
+            part = vec.NewWords()
+        } else {
+            part.Push(codes.At(at))
+        }
+        at += 1
+    }
+    out.Push(unicode.FromCodes(part))
+    out
+}
+
+fn blanksFor(value String) String {
+    const codes = unicode.Codes(value)
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        const isBlank = code == 95 || code == 126
+        out.Push(32 if isBlank else code)
+        at += 1
+    }
+    unicode.FromCodes(out)
+}
+
+fn add(&index Index, words vec.Vec<String>) void {
+    var texts = vec.New<Text>()
+    var at usize = 2
+    while at + 1 < words.Len() {
+        const weight = parse.U64(wordAt(words, at)) else {
+            panic("no weight")
+        }
+        const value = blanksFor(wordAt(words, at + 1))
+        texts.Push(Text { Value = value Weight = weight })
+        at += 2
+    }
+    index.AddTexts(wordAt(words, 1), texts)
+}
+
+fn check(index Index, words vec.Vec<String>) void {
+    const query = blanksFor(wordAt(words, 1))
+    const hits = index.Search(query, 1000)
+    if hits.Len() * 2 + 2 != words.Len() {
+        panic("the hits of " + query + " are too many or too few")
+    }
+    hits.Each(fn(at usize, hit Hit) void capture(words, query) {
+        const right = parse.F64(wordAt(words, at * 2 + 3)) else {
+            panic("no score")
+        }
+        // Hits with the same score may stand in another order.
+        if reals.Abs(hit.Score - right) > 0.00000001 {
+            panic("the score of " + hit.ID + " for " + query + " differs")
+        }
+    })
+}
+
+test "hits have the scores of the formula" {
+    const file = fs.ReadTextSync("testdata/queries.txt", 4194304) else {
+        panic("cannot read the queries")
+    }
+    var index = New()
+    var seen = 0
+    split(file, 10).Each(
+        fn(at usize, line String) void capture(&index, &seen) {
+            const words = split(line, 32)
+            const kind = wordAt(words, 0)
+            if kind == "+" {
+                add(&index, words)
+            }
+            if kind == "-" {
+                expect(index.Remove(wordAt(words, 1)))
+            }
+            if kind == "?" {
+                check(index, words)
+                seen += 1
+            }
+        }
+    )
+    expect(seen > 800)
+}

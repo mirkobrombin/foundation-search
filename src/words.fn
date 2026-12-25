@@ -1,0 +1,159 @@
+package search
+
+import std.text
+import unicode
+import vec
+
+// Brings a text into the form in which words are compared: without regard to
+// case, to accents, and to other shapes of the same letter.
+fn plain(value String) String {
+    const codes = unicode.Codes(unicode.Fold(unicode.NFKD(value)))
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        // The accents of the alphabets of Europe. Marks of other scripts are
+        // letters of their own.
+        if code < 768 || code > 879 {
+            const isBreak = isApostrophe(code)
+            out.Push(32 if isBreak else code)
+        }
+        at += 1
+    }
+    unicode.NFC(unicode.FromCodes(out))
+}
+
+// An apostrophe parts words, so that `l'acqua` is found by `acqua`.
+fn isApostrophe(code u64) bool {
+    code == 39 || code == 8217
+}
+
+// Cuts a text into the words that are searched for.
+fn wordsOf(value String) vec.Vec<String> {
+    var out = vec.New<String>()
+    unicode.Words(plain(value)).Each(
+        fn(at usize, word String) void capture(&out) {
+            if hasLetter(word) {
+                out.Push(text.Copy(word))
+            }
+        }
+    )
+    out
+}
+
+fn hasLetter(word String) bool {
+    const codes = unicode.Codes(word)
+    var at usize = 0
+    while at < codes.Len() {
+        const code = codes.At(at)
+        if unicode.IsLetter(code) || unicode.IsNumber(code) return true
+        at += 1
+    }
+    false
+}
+
+fn wordAt(words vec.Vec<String>, at usize) String {
+    const out = words.At(at, text.Copy) else {
+        return ""
+    }
+    out
+}
+
+// What a part of a query asks of a document.
+enum need {
+    // Makes the document rank higher.
+    may
+    // Must be there.
+    must
+    // Must not be there.
+    never
+}
+
+// Words that follow each other, or a single one. The last one may be only the
+// start of a word.
+struct clause {
+    need need
+    words vec.Vec<String>
+    isStart bool
+}
+
+// Reads a query part by part.
+struct query {
+    codes vec.Words
+    at usize
+
+    fn peek(self) u64 {
+        if self.at >= self.codes.Len() return 0
+        self.codes.At(self.at)
+    }
+
+    fn skipBlanks(&self) void {
+        while self.at < self.codes.Len() && isBlank(self.peek()) {
+            self.at += 1
+        }
+    }
+
+    // Reads up to a quote, or up to a blank outside of quotes.
+    fn until(&self, isQuoted bool) String {
+        var out = vec.NewWords()
+        while self.at < self.codes.Len() {
+            const code = self.peek()
+            if isQuoted && code == 34 {
+                break
+            }
+            if !isQuoted && (isBlank(code) || code == 34) {
+                break
+            }
+            out.Push(code)
+            self.at += 1
+        }
+        unicode.FromCodes(out)
+    }
+
+    fn next(&self) Option<clause> {
+        self.skipBlanks()
+        if self.at >= self.codes.Len() return .None
+        var need = need.may
+        if self.peek() == 43 {
+            need = .must
+            self.at += 1
+        }
+        if self.peek() == 45 {
+            need = .never
+            self.at += 1
+        }
+        const isQuoted = self.peek() == 34
+        if isQuoted {
+            self.at += 1
+        }
+        const written = self.until(isQuoted)
+        if isQuoted && self.at < self.codes.Len() {
+            self.at += 1
+        }
+        var isStart = text.EndsWith(written, "*")
+        if self.peek() == 42 {
+            isStart = true
+            self.at += 1
+        }
+        const words = wordsOf(written)
+        .Some(clause { need = need words = words isStart = isStart })
+    }
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13) || code == 160 || code == 12288
+}
+
+fn clausesOf(value String) vec.Vec<clause> {
+    var query = query { codes = unicode.Codes(value) at = 0 }
+    var out = vec.New<clause>()
+    while true {
+        const next = query.next() else {
+            break
+        }
+        if !next.words.IsEmpty() {
+            out.Push($next)
+        }
+    }
+    out
+}

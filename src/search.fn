@@ -1,0 +1,693 @@
+package search
+
+import ordmap
+import reals
+import std.text
+import vec
+
+// A text of a document and how much its words count.
+struct Text {
+    // Holds the text.
+    Value String
+    // Tells how often each word counts, such as 3 for a title and 1 for the
+    // rest. The most is 65535.
+    Weight u64
+}
+
+struct document {
+    id String
+    // Counts the words, each as often as it weighs.
+    length u64
+    terms vec.Vec<String>
+    isLive bool
+
+    fn copy(self) document {
+        var terms = vec.New<String>()
+        self.terms.Each(fn(at usize, term String) void capture(&terms) {
+            terms.Push(text.Copy(term))
+        })
+        document {
+            id = text.Copy(self.id)
+            length = self.length
+            terms = terms
+            isLive = self.isLive
+        }
+    }
+}
+
+// A document that fits a query.
+struct Hit {
+    // Holds the name that the document was added with.
+    ID String
+    // Tells how well the document fits. The number has a meaning only next to
+    // others of the same query.
+    Score f64
+}
+
+// The documents that can be searched, with the places of all their words.
+struct Index {
+    // Holds for each word its places: the number of a document, the weight of
+    // the word in it, how many places follow, and the places. The lowest 16
+    // bits of a place are its weight.
+    terms ordmap.Map<String, vec.Words>
+    documents vec.Vec<document>
+    numbers vec.Map<u64>
+    count u64
+    length u64
+
+    // Counts the documents.
+    fn Len(self) u64 {
+        self.count
+    }
+
+    // Tells whether there is a document of a name.
+    fn Has(self, id String) bool {
+        self.numbers.Has(id)
+    }
+
+    // Adds a document under a name, or puts it in the place of the one that has
+    // the name.
+    fn Add(&self, id String, value String) void {
+        var texts = vec.New<Text>()
+        texts.Push(Text { Value = text.Copy(value) Weight = 1 })
+        self.AddTexts(id, texts)
+    }
+
+    // Adds a document of several texts that count differently, such as a title
+    // and a body.
+    fn AddTexts(&self, id String, texts vec.Vec<Text>) void {
+        discard self.Remove(id)
+        const number = u64.From(self.documents.Len())
+        var found = placesOf(texts)
+        var terms = vec.New<String>()
+        found.terms.Each(
+            fn(
+                term String,
+                places places
+            ) void capture(&self, &terms, number) {
+                self.put(term, number, places)
+                terms.Push(text.Copy(term))
+            }
+        )
+        self.documents.Push(document {
+            id = text.Copy(id)
+            length = found.length
+            terms = terms
+            isLive = true
+        })
+        discard self.numbers.Set(text.Copy(id), number)
+        self.count += 1
+        self.length += found.length
+    }
+
+    fn put(&self, term String, number u64, places places) void {
+        if self.addPlaces(term, number, places) return
+        discard self.terms.Set(text.Copy(term), vec.NewWords())
+        discard self.addPlaces(term, number, places)
+    }
+
+    fn addPlaces(&self, term String, number u64, places places) bool {
+        self.terms.Edit(
+            term,
+            fn(&all vec.Words) void capture(number, places) {
+                all.Push(number)
+                all.Push(places.weight)
+                all.Push(u64.From(places.at.Len()))
+                addAll(&all, places.at)
+            }
+        )
+    }
+
+    // Takes a document out. Returns whether it was there.
+    fn Remove(&self, id String) bool {
+        const number = self.numbers.Remove(id) else {
+            return false
+        }
+        const at = usize.From(number)
+        var terms = vec.New<String>()
+        var length u64 = 0
+        discard self.documents.Edit(
+            at,
+            fn(&document document) void capture(&terms, &length) {
+                length = document.length
+                document.isLive = false
+                document.terms.Each(
+                    fn(at usize, term String) void capture(&terms) {
+                        terms.Push(text.Copy(term))
+                    }
+                )
+                document.terms.Clear()
+            }
+        )
+        terms.Each(fn(at usize, term String) void capture(&self, number) {
+            self.take(term, number)
+        })
+        self.count -= 1
+        self.length -= length
+        if u64.From(self.documents.Len()) > self.count * 2 + 64 {
+            self.tidy()
+        }
+        true
+    }
+
+    // Numbers the documents again, without those that were taken out.
+    fn tidy(&self) void {
+        var live = vec.New<document>()
+        var numbers = vec.NewWords()
+        self.documents.Each(
+            fn(at usize, one document) void capture(&live, &numbers) {
+                numbers.Push(u64.From(live.Len()))
+                if one.isLive {
+                    live.Push(one.copy())
+                }
+            }
+        )
+        self.documents = live
+        var words = vec.New<String>()
+        self.terms.Each(
+            fn(term String, all vec.Words) void capture(&words) {
+                words.Push(text.Copy(term))
+            }
+        )
+        words.Each(fn(at usize, term String) void capture(&self, numbers) {
+            discard self.terms.Edit(
+                term,
+                fn(&all vec.Words) void capture(numbers) {
+                    renumber(&all, numbers)
+                }
+            )
+        })
+        self.documents.Each(
+            fn(at usize, one document) void capture(&self) {
+                discard self.numbers.Set(text.Copy(one.id), u64.From(at))
+            }
+        )
+    }
+
+    fn take(&self, term String, number u64) void {
+        var isEmpty = false
+        discard self.terms.Edit(
+            term,
+            fn(&all vec.Words) void capture(number, &isEmpty) {
+                const kept = without(all, number)
+                all = kept
+                isEmpty = all.IsEmpty()
+            }
+        )
+        if isEmpty {
+            discard self.terms.Remove(term)
+        }
+    }
+
+    // Finds the documents that fit a query the best, at most some of them. A
+    // query has words, `"words in a row"`, `sta*` for the start of a word, and
+    // `+` or `-` before what must or must not be there.
+    fn Search(self, query String, most usize) vec.Vec<Hit> {
+        const clauses = clausesOf(query)
+        var tally = tally {
+            scores = vec.NewFloats()
+            seen = vec.NewWords()
+            musts = 0
+        }
+        tally.scores.Resize(self.documents.Len(), 0.0)
+        tally.seen.Resize(self.documents.Len(), 0)
+        clauses.Each(fn(at usize, clause clause) void capture(self, &tally) {
+            self.count(clause, &tally)
+        })
+        self.best(tally, most)
+    }
+
+    fn count(self, clause clause, &tally tally) void {
+        if clause.need == .must {
+            tally.musts += 1
+        }
+        const matches = self.matchesOf(clause)
+        const average = reals.OfUnsigned(self.length) /
+            reals.OfUnsigned(self.count)
+        var at usize = 0
+        while at < matches.numbers.Len() {
+            const number = usize.From(matches.numbers.At(at))
+            const weight = reals.OfUnsigned(matches.weights.At(at))
+            const part = reals.OfUnsigned(self.lengthOf(number)) / average
+            const score = matches.rarity * weight * 2.2 /
+                (weight + 1.2 * (0.25 + 0.75 * part))
+            tally.add(number, clause.need, score)
+            at += 1
+        }
+    }
+
+    fn lengthOf(self, number usize) u64 {
+        var out u64 = 0
+        discard self.documents.Visit(
+            number,
+            fn(document document) void capture(&out) {
+                out = document.length
+            }
+        )
+        out
+    }
+
+    // Tells how much a word that some documents have says about them.
+    fn rarityOf(self, documents u64) f64 {
+        const have = reals.OfUnsigned(documents)
+        const all = reals.OfUnsigned(self.count)
+        reals.Log(1.0 + (all - have + 0.5) / (have + 0.5))
+    }
+
+    fn matchesOf(self, clause clause) matches {
+        if clause.words.Len() == 1 {
+            const word = wordAt(clause.words, 0)
+            if clause.isStart return self.startsOf(word)
+            return self.wordOf(word)
+        }
+        self.rowsOf(clause)
+    }
+
+    fn wordOf(self, word String) matches {
+        var out = noMatches()
+        discard self.terms.Visit(
+            word,
+            fn(all vec.Words) void capture(self, &out) {
+                const found = self.matchesIn(all)
+                out = found
+            }
+        )
+        out
+    }
+
+    // Adds up the weights of all words that start in the same way.
+    fn startsOf(self, start String) matches {
+        var weights = vec.NewWords()
+        weights.Resize(self.documents.Len(), 0)
+        self.eachStart(start, fn(all vec.Words) void capture(&weights) {
+            var at usize = 0
+            while at < all.Len() {
+                const number = usize.From(all.At(at))
+                const sum = weights.At(number) + all.At(at + 1)
+                weights.Set(number, sum)
+                const next = entryEnd(all, at)
+                at = next
+            }
+        })
+        var out = noMatches()
+        var number usize = 0
+        while number < weights.Len() {
+            if weights.At(number) > 0 {
+                out.numbers.Push(u64.From(number))
+                out.weights.Push(weights.At(number))
+            }
+            number += 1
+        }
+        out.rarity = self.rarityOf(u64.From(out.numbers.Len()))
+        out
+    }
+
+    fn matchesIn(self, all vec.Words) matches {
+        var out = noMatches()
+        var at usize = 0
+        while at < all.Len() {
+            out.numbers.Push(all.At(at))
+            out.weights.Push(all.At(at + 1))
+            at = entryEnd(all, at)
+        }
+        out.rarity = self.rarityOf(u64.From(out.numbers.Len()))
+        out
+    }
+
+    // Returns the places of a word, or of all words that start like it.
+    fn listsOf(self, word String, isStart bool) vec.Vec<vec.Words> {
+        var out = vec.New<vec.Words>()
+        if !isStart {
+            discard self.terms.Visit(
+                word,
+                fn(all vec.Words) void capture(&out) {
+                    out.Push(all.Copy())
+                }
+            )
+            return out
+        }
+        self.eachStart(word, fn(all vec.Words) void capture(&out) {
+            out.Push(all.Copy())
+        })
+        out
+    }
+
+    fn eachStart(self, start String, visit fn(vec.Words) void) void {
+        var at = self.terms.Rank(start)
+        var isIn = true
+        while isIn && at < self.terms.Len() {
+            isIn = false
+            discard self.terms.VisitAt(
+                at,
+                fn(
+                    term String,
+                    all vec.Words
+                ) void capture(start, visit, &isIn) {
+                    if text.StartsWith(term, start) {
+                        visit(all)
+                        isIn = true
+                    }
+                }
+            )
+            at += 1
+        }
+    }
+
+    // Finds the documents that have the words in a row.
+    fn rowsOf(self, clause clause) matches {
+        var held = vec.NewWords()
+        var rarity = 0.0
+        var at usize = 0
+        while at < clause.words.Len() {
+            const isLast = at + 1 == clause.words.Len()
+            const word = wordAt(clause.words, at)
+            const all = merge($self.listsOf(word, clause.isStart && isLast))
+            rarity += self.matchesIn(all).rarity
+            const next = follow(held, all, at == 0)
+            held = next
+            at += 1
+        }
+        var out = self.matchesIn(held)
+        out.rarity = rarity
+        out
+    }
+
+    fn best(self, tally tally, most usize) vec.Vec<Hit> {
+        var order = vec.New<ranked>()
+        var at usize = 0
+        while at < tally.scores.Len() {
+            if tally.isHit(at) {
+                order.Push(ranked { number = at score = tally.scores.At(at) })
+            }
+            at += 1
+        }
+        order.Sort(fn(left ranked, right ranked) i32 {
+            if left.score > right.score return -1
+            if left.score < right.score return 1
+            0
+        })
+        order.Truncate(most)
+        var out = vec.New<Hit>()
+        order.Each(fn(at usize, one ranked) void capture(self, &out) {
+            const score = one.score
+            discard self.documents.Visit(
+                one.number,
+                fn(document document) void capture(&out, score) {
+                    out.Push(Hit { ID = text.Copy(document.id) Score = score })
+                }
+            )
+        })
+        out
+    }
+}
+
+fn renumber(&all vec.Words, numbers vec.Words) void {
+    var at usize = 0
+    while at < all.Len() {
+        const number = numbers.At(usize.From(all.At(at)))
+        all.Set(at, number)
+        const next = entryEnd(all, at)
+        at = next
+    }
+}
+
+struct ranked {
+    number usize
+    score f64
+}
+
+// The documents that have what a part of a query asks for.
+struct matches {
+    numbers vec.Words
+    weights vec.Words
+    rarity f64
+}
+
+fn noMatches() matches {
+    matches {
+        numbers = vec.NewWords()
+        weights = vec.NewWords()
+        rarity = 0.0
+    }
+}
+
+// Adds up what the parts of a query find.
+struct tally {
+    scores vec.Floats
+    // Counts for each document the parts that it must have and has. A document
+    // that has what must not be there has 1 million more.
+    seen vec.Words
+    musts u64
+
+    fn add(&self, number usize, need need, score f64) void {
+        const seen = self.seen.At(number)
+        const sum = self.scores.At(number) + score
+        match need {
+            may: self.scores.Set(number, sum)
+            must: {
+                self.scores.Set(number, sum)
+                self.seen.Set(number, seen + 1)
+            }
+            never: self.seen.Set(number, seen + 1000000)
+        }
+    }
+
+    fn isHit(self, number usize) bool {
+        self.seen.At(number) == self.musts && self.scores.At(number) > 0.0
+    }
+}
+
+// The places of a word in one document.
+struct places {
+    weight u64
+    at vec.Words
+}
+
+struct found {
+    terms vec.Map<places>
+    length u64
+}
+
+fn placesOf(texts vec.Vec<Text>) found {
+    var out = found { terms = vec.NewMap<places>() length = 0 }
+    var place u64 = 0
+    texts.Each(fn(at usize, one Text) void capture(&out, &place) {
+        const weight = one.Weight if one.Weight < 65536 else 65535
+        wordsOf(one.Value).Each(
+            fn(at usize, word String) void capture(&out, &place, weight) {
+                out.put(word, place, weight)
+                place += 1
+            }
+        )
+        // Words of two texts are never in a row.
+        place += 1
+    })
+    out
+}
+
+methods found {
+    fn put(&self, word String, place u64, weight u64) void {
+        self.length += weight
+        if self.addPlace(word, place, weight) return
+        const none = places { weight = 0 at = vec.NewWords() }
+        discard self.terms.Set(text.Copy(word), $none)
+        discard self.addPlace(word, place, weight)
+    }
+
+    fn addPlace(&self, word String, place u64, weight u64) bool {
+        self.terms.Edit(
+            word,
+            fn(&places places) void capture(place, weight) {
+                places.weight += weight
+                places.at.Push((place << 16) | weight)
+            }
+        )
+    }
+}
+
+fn addAll(&into vec.Words, from vec.Words) void {
+    var at usize = 0
+    while at < from.Len() {
+        into.Push(from.At(at))
+        at += 1
+    }
+}
+
+// Returns where the entry of a document ends.
+fn entryEnd(list vec.Words, at usize) usize {
+    at + 3 + usize.From(list.At(at + 2))
+}
+
+// Copies one entry of a list of places.
+fn addEntry(&into vec.Words, from vec.Words, at usize) usize {
+    const end = entryEnd(from, at)
+    var place = at
+    while place < end {
+        into.Push(from.At(place))
+        place += 1
+    }
+    end
+}
+
+fn without(all vec.Words, number u64) vec.Words {
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < all.Len() {
+        if all.At(at) == number {
+            at = entryEnd(all, at)
+        } else {
+            at = addEntry(&out, all, at)
+        }
+    }
+    out
+}
+
+// Brings the places of several words into one list, by the documents. Lists are
+// joined in pairs, so that none is copied often.
+fn merge($lists vec.Vec<vec.Words>) vec.Words {
+    var left = lists
+    while left.Len() > 1 {
+        var next = vec.New<vec.Words>()
+        var held = vec.NewWords()
+        left.Each(fn(at usize, list vec.Words) void capture(&next, &held) {
+            if at % 2 == 0 {
+                held = list.Copy()
+                return
+            }
+            next.Push(mergeTwo(held, list))
+            held = vec.NewWords()
+        })
+        if !held.IsEmpty() {
+            next.Push(held.Copy())
+        }
+        left = next
+    }
+    const out = left.Pop() else {
+        return vec.NewWords()
+    }
+    out
+}
+
+fn mergeTwo(left vec.Words, right vec.Words) vec.Words {
+    var out = vec.NewWords()
+    var one usize = 0
+    var two usize = 0
+    while one < left.Len() || two < right.Len() {
+        const first = numberAt(left, one)
+        const second = numberAt(right, two)
+        if first < second {
+            one = addEntry(&out, left, one)
+            continue
+        }
+        if second < first {
+            two = addEntry(&out, right, two)
+            continue
+        }
+        out.Push(first)
+        out.Push(left.At(one + 1) + right.At(two + 1))
+        out.Push(left.At(one + 2) + right.At(two + 2))
+        one = addSorted(&out, left, one, right, two)
+        two = entryEnd(right, two)
+    }
+    out
+}
+
+// Returns the number of the document of an entry, or one after all others.
+fn numberAt(list vec.Words, at usize) u64 {
+    if at >= list.Len() return 18446744073709551615
+    list.At(at)
+}
+
+// Adds the places of two entries in order, and returns where the first ends.
+fn addSorted(
+    &into vec.Words,
+    left vec.Words,
+    one usize,
+    right vec.Words,
+    two usize
+) usize {
+    const end = entryEnd(left, one)
+    const last = entryEnd(right, two)
+    var first = one + 3
+    var second = two + 3
+    while first < end || second < last {
+        const isLeft = second == last ||
+            (first < end && left.At(first) < right.At(second))
+        if isLeft {
+            into.Push(left.At(first))
+            first += 1
+        } else {
+            into.Push(right.At(second))
+            second += 1
+        }
+    }
+    end
+}
+
+// Keeps the places of the second list that stand right after one of the first.
+// The first word of a row keeps all.
+fn follow(before vec.Words, next vec.Words, isFirst bool) vec.Words {
+    if isFirst return next.Copy()
+    var out = vec.NewWords()
+    var one usize = 0
+    var two usize = 0
+    while one < before.Len() && two < next.Len() {
+        const first = before.At(one)
+        const second = next.At(two)
+        if first == second {
+            addFollowing(&out, before, one, next, two)
+        }
+        if first <= second {
+            one = entryEnd(before, one)
+        }
+        if second <= first {
+            two = entryEnd(next, two)
+        }
+    }
+    out
+}
+
+fn addFollowing(
+    &into vec.Words,
+    before vec.Words,
+    one usize,
+    next vec.Words,
+    two usize
+) void {
+    const end = entryEnd(before, one)
+    const last = entryEnd(next, two)
+    var places = vec.NewWords()
+    var weight u64 = 0
+    var first = one + 3
+    var second = two + 3
+    while first < end && second < last {
+        const wanted = (before.At(first) >> 16) + 1
+        const place = next.At(second) >> 16
+        if wanted == place {
+            places.Push(next.At(second))
+            weight += next.At(second) & 65535
+        }
+        if wanted <= place {
+            first += 1
+        }
+        if place <= wanted {
+            second += 1
+        }
+    }
+    if places.IsEmpty() return
+    into.Push(before.At(one))
+    into.Push(weight)
+    into.Push(u64.From(places.Len()))
+    addAll(&into, places)
+}
+
+// Starts without any documents.
+fn New() Index {
+    Index {
+        terms = ordmap.NewTexts<vec.Words>()
+        documents = vec.New<document>()
+        numbers = vec.NewMap<u64>()
+        count = 0
+        length = 0
+    }
+}
