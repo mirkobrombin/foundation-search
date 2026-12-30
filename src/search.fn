@@ -177,11 +177,13 @@ struct Index {
                 }
             )
         })
-        self.documents.Each(
+        const documents = replace self.documents with vec.New<document>()
+        documents.Each(
             fn(at usize, one document) void capture(&self) {
                 discard self.numbers.Set(text.Copy(one.id), u64.From(at))
             }
         )
+        self.documents = documents
     }
 
     fn take(&self, term String, number u64) void {
